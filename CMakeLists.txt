@@ -1,21 +1,15 @@
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.16)
 
-project(simple-opencv-kalman-tracker)
+project(simple-opencv-kalman-tracker LANGUAGES CXX)
 
-set(CMAKE_BUILD_TYPE Debug)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package( OpenCV REQUIRED )
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
 
+find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui videoio video)
 
-
-set(SRC_PATH source )
-
-set(${PROJECT_NAME}_SRC
-   ${SRC_PATH}/opencv-kalman.cpp
-)
-
-
-#########################################################
-# Executable
-add_executable( ${PROJECT_NAME} ${${PROJECT_NAME}_SRC} )
-target_link_libraries( ${PROJECT_NAME} ${OpenCV_LIBS} )
+add_executable(${PROJECT_NAME} source/opencv-kalman.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${OpenCV_LIBS})

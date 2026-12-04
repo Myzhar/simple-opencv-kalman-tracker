@@ -1,288 +1,216 @@
-/******************************************
- * OpenCV Tutorial: Ball Tracking using   *
- * Kalman Filter                          *
- ******************************************/
+// Ball tracker: HSV color segmentation + Kalman filter (OpenCV 4.x / 5.x)
+// Usage: ./simple-opencv-kalman-tracker [camera_index | video_file]
 
-// Module "core"
-#include <opencv2/core/core.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/highgui.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
+#include <opencv2/videoio.hpp>
 
-// Module "highgui"
-#include <opencv2/highgui/highgui.hpp>
-
-// Module "imgproc"
-#include <opencv2/imgproc/imgproc.hpp>
-
-// Module "video"
-#include <opencv2/video/video.hpp>
-
-// Output
+#include <algorithm>
+#include <cstdio>
 #include <iostream>
-
-// Vector
+#include <string>
 #include <vector>
 
-using namespace std;
+// ----> Color to be tracked (hue in degrees, 0-360)
+constexpr int MIN_H_DEG = 200;
+constexpr int MAX_H_DEG = 300;
+// <---- Color to be tracked
 
-// >>>>> Color to be tracked
-#define MIN_H_BLUE 200
-#define MAX_H_BLUE 300
-// <<<<< Color to be tracked
+constexpr int MIN_BLOB_AREA = 400;       // [px^2] reject small blobs
+constexpr float MIN_SQUARENESS = 0.75f;  // short side / long side of the bbox
+constexpr int MAX_LOST_FRAMES = 30;      // frames without a detection before reset
 
-
-int main()
+int main(int argc, char** argv)
 {
-    // Camera frame
-    cv::Mat frame;
-
-    // >>>> Kalman Filter
-    int stateSize = 6;
-    int measSize = 4;
-    int contrSize = 0;
-
-    unsigned int type = CV_32F;
-    cv::KalmanFilter kf(stateSize, measSize, contrSize, type);
-
-    cv::Mat state(stateSize, 1, type);  // [x,y,v_x,v_y,w,h]
-    cv::Mat meas(measSize, 1, type);    // [z_x,z_y,z_w,z_h]
-    //cv::Mat procNoise(stateSize, 1, type)
-    // [E_x,E_y,E_v_x,E_v_y,E_w,E_h]
-
-    // Transition State Matrix A
-    // Note: set dT at each processing step!
-    // [ 1 0 dT 0  0 0 ]
-    // [ 0 1 0  dT 0 0 ]
-    // [ 0 0 1  0  0 0 ]
-    // [ 0 0 0  1  0 0 ]
-    // [ 0 0 0  0  1 0 ]
-    // [ 0 0 0  0  0 1 ]
-    cv::setIdentity(kf.transitionMatrix);
-
-    // Measure Matrix H
-    // [ 1 0 0 0 0 0 ]
-    // [ 0 1 0 0 0 0 ]
-    // [ 0 0 0 0 1 0 ]
-    // [ 0 0 0 0 0 1 ]
-    kf.measurementMatrix = cv::Mat::zeros(measSize, stateSize, type);
-    kf.measurementMatrix.at<float>(0) = 1.0f;
-    kf.measurementMatrix.at<float>(7) = 1.0f;
-    kf.measurementMatrix.at<float>(16) = 1.0f;
-    kf.measurementMatrix.at<float>(23) = 1.0f;
-
-    // Process Noise Covariance Matrix Q
-    // [ Ex   0   0     0     0    0  ]
-    // [ 0    Ey  0     0     0    0  ]
-    // [ 0    0   Ev_x  0     0    0  ]
-    // [ 0    0   0     Ev_y  0    0  ]
-    // [ 0    0   0     0     Ew   0  ]
-    // [ 0    0   0     0     0    Eh ]
-    //cv::setIdentity(kf.processNoiseCov, cv::Scalar(1e-2));
-    kf.processNoiseCov.at<float>(0) = 1e-2;
-    kf.processNoiseCov.at<float>(7) = 1e-2;
-    kf.processNoiseCov.at<float>(14) = 5.0f;
-    kf.processNoiseCov.at<float>(21) = 5.0f;
-    kf.processNoiseCov.at<float>(28) = 1e-2;
-    kf.processNoiseCov.at<float>(35) = 1e-2;
-
-    // Measures Noise Covariance Matrix R
-    cv::setIdentity(kf.measurementNoiseCov, cv::Scalar(1e-1));
-    // <<<< Kalman Filter
-
-    // Camera Index
-    int idx = 0;
-
-    // Camera Capture
+    // ----> Video source: camera index (default 0) or video file
+    std::string src = (argc > 1) ? argv[1] : "0";
     cv::VideoCapture cap;
-
-    // >>>>> Camera Settings
-    if (!cap.open(idx))
-    {
-        cout << "Webcam not connected.\n" << "Please verify\n";
+    bool isFile = false;
+    if (src.find_first_not_of("0123456789") == std::string::npos) {
+        cap.open(std::stoi(src));
+        cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280);
+        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+    } else {
+        cap.open(src);
+        isFile = true;
+    }
+    if (!cap.isOpened()) {
+        std::cerr << "Cannot open video source '" << src << "'\n";
         return EXIT_FAILURE;
     }
+    const double fileFps = isFile ? cap.get(cv::CAP_PROP_FPS) : 0.0;
+    // <---- Video source
 
-    cap.set(CV_CAP_PROP_FRAME_WIDTH, 1024);
-    cap.set(CV_CAP_PROP_FRAME_HEIGHT, 768);
-    // <<<<< Camera Settings
+    // ----> Kalman filter: state [x, y, vx, vy, w, h], measurement [zx, zy, zw, zh]
+    const int stateSize = 6;
+    const int measSize = 4;
+    const int contrSize = 0;
+    const int type = CV_32F;
+    cv::KalmanFilter kf(stateSize, measSize, contrSize, type);
 
-    cout << "\nHit 'q' to exit...\n";
+    cv::Mat state(stateSize, 1, type);
+    cv::Mat meas(measSize, 1, type);
 
-    char ch = 0;
+    // Transition matrix A: constant velocity for (x, y), constant size for (w, h).
+    // The dT terms in A(0,2) and A(1,3) are updated at every frame.
+    cv::setIdentity(kf.transitionMatrix);
 
-    double ticks = 0;
+    // Measurement matrix H: we measure x, y, w, h, but not the velocity.
+    kf.measurementMatrix = cv::Mat::zeros(measSize, stateSize, type);
+    kf.measurementMatrix.at<float>(0, 0) = 1.0f;
+    kf.measurementMatrix.at<float>(1, 1) = 1.0f;
+    kf.measurementMatrix.at<float>(2, 4) = 1.0f;
+    kf.measurementMatrix.at<float>(3, 5) = 1.0f;
+
+    // Process noise covariance Q (diagonal)
+    kf.processNoiseCov = cv::Mat::zeros(stateSize, stateSize, type);
+    kf.processNoiseCov.at<float>(0, 0) = 1e-2f;  // x  [px^2]
+    kf.processNoiseCov.at<float>(1, 1) = 1e-2f;  // y  [px^2]
+    kf.processNoiseCov.at<float>(2, 2) = 5.0f;   // vx [(px/s)^2]
+    kf.processNoiseCov.at<float>(3, 3) = 5.0f;   // vy [(px/s)^2]
+    kf.processNoiseCov.at<float>(4, 4) = 1e-2f;  // w  [px^2]
+    kf.processNoiseCov.at<float>(5, 5) = 1e-2f;  // h  [px^2]
+
+    // Measurement noise covariance R
+    cv::setIdentity(kf.measurementNoiseCov, cv::Scalar::all(1e-1));
+    // <---- Kalman filter
+
+    std::cout << "Press 'q' or ESC to exit\n";
+    std::cout << "frame,detected,meas_x,meas_y,est_x,est_y\n";
+
+    cv::Mat frame, blur, hsv, mask;
     bool found = false;
-
     int notFoundCount = 0;
+    int frameIdx = 0;
+    int64 prevTicks = cv::getTickCount();
 
-    // >>>>> Main loop
-    while (ch != 'q' && ch != 'Q')
-    {
-        double precTick = ticks;
-        ticks = (double) cv::getTickCount();
+    // ----> Main loop
+    while (true) {
+        if (!cap.read(frame) || frame.empty()) {
+            break;
+        }
 
-        double dT = (ticks - precTick) / cv::getTickFrequency(); //seconds
+        // Time elapsed since the previous frame [s]
+        const int64 ticks = cv::getTickCount();
+        double dT = static_cast<double>(ticks - prevTicks) / cv::getTickFrequency();
+        prevTicks = ticks;
+        if (fileFps > 0.0) {
+            dT = 1.0 / fileFps;  // video file: use the nominal frame period
+        }
 
-        // Frame acquisition
-        cap >> frame;
+        cv::Mat res = frame.clone();
 
-        cv::Mat res;
-        frame.copyTo( res );
-
-        if (found)
-        {
-            // >>>> Matrix A
-            kf.transitionMatrix.at<float>(2) = dT;
-            kf.transitionMatrix.at<float>(9) = dT;
-            // <<<< Matrix A
-
-            cout << "dT:" << endl << dT << endl;
+        // ----> PREDICT
+        if (found) {
+            kf.transitionMatrix.at<float>(0, 2) = static_cast<float>(dT);
+            kf.transitionMatrix.at<float>(1, 3) = static_cast<float>(dT);
 
             state = kf.predict();
-            cout << "State post:" << endl << state << endl;
 
             cv::Rect predRect;
-            predRect.width = state.at<float>(4);
-            predRect.height = state.at<float>(5);
-            predRect.x = state.at<float>(0) - predRect.width / 2;
-            predRect.y = state.at<float>(1) - predRect.height / 2;
+            predRect.width = cvRound(state.at<float>(4));
+            predRect.height = cvRound(state.at<float>(5));
+            predRect.x = cvRound(state.at<float>(0) - state.at<float>(4) / 2);
+            predRect.y = cvRound(state.at<float>(1) - state.at<float>(5) / 2);
 
-            cv::Point center;
-            center.x = state.at<float>(0);
-            center.y = state.at<float>(1);
-            cv::circle(res, center, 2, CV_RGB(255,0,0), -1);
-
-            cv::rectangle(res, predRect, CV_RGB(255,0,0), 2);
+            const cv::Point center(cvRound(state.at<float>(0)), cvRound(state.at<float>(1)));
+            cv::circle(res, center, 2, cv::Scalar(0, 0, 255), cv::FILLED);
+            cv::rectangle(res, predRect, cv::Scalar(0, 0, 255), 2);
         }
+        // <---- PREDICT
 
-        // >>>>> Noise smoothing
-        cv::Mat blur;
+        // ----> Color segmentation
         cv::GaussianBlur(frame, blur, cv::Size(5, 5), 3.0, 3.0);
-        // <<<<< Noise smoothing
+        cv::cvtColor(blur, hsv, cv::COLOR_BGR2HSV);
+        // OpenCV stores 8-bit hue as degrees / 2 (range 0-179)
+        cv::inRange(hsv, cv::Scalar(MIN_H_DEG / 2, 100, 80),
+                    cv::Scalar(MAX_H_DEG / 2, 255, 255), mask);
+        cv::erode(mask, mask, cv::Mat(), cv::Point(-1, -1), 2);
+        cv::dilate(mask, mask, cv::Mat(), cv::Point(-1, -1), 2);
+        // <---- Color segmentation
 
-        // >>>>> HSV conversion
-        cv::Mat frmHsv;
-        cv::cvtColor(blur, frmHsv, CV_BGR2HSV);
-        // <<<<< HSV conversion
+        // ----> Contour detection and filtering
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
-        // >>>>> Color Thresholding
-        // Note: change parameters for different colors
-        cv::Mat rangeRes = cv::Mat::zeros(frame.size(), CV_8UC1);
-        cv::inRange(frmHsv, cv::Scalar(MIN_H_BLUE / 2, 100, 80),
-                    cv::Scalar(MAX_H_BLUE / 2, 255, 255), rangeRes);
-        // <<<<< Color Thresholding
-
-        // >>>>> Improving the result
-        cv::erode(rangeRes, rangeRes, cv::Mat(), cv::Point(-1, -1), 2);
-        cv::dilate(rangeRes, rangeRes, cv::Mat(), cv::Point(-1, -1), 2);
-        // <<<<< Improving the result
-
-        // Thresholding viewing
-        cv::imshow("Threshold", rangeRes);
-
-        // >>>>> Contours detection
-        vector<vector<cv::Point> > contours;
-        cv::findContours(rangeRes, contours, CV_RETR_EXTERNAL,
-                         CV_CHAIN_APPROX_NONE);
-        // <<<<< Contours detection
-
-        // >>>>> Filtering
-        vector<vector<cv::Point> > balls;
-        vector<cv::Rect> ballsBox;
-        for (size_t i = 0; i < contours.size(); i++)
-        {
-            cv::Rect bBox;
-            bBox = cv::boundingRect(contours[i]);
-
-            float ratio = (float) bBox.width / (float) bBox.height;
-            if (ratio > 1.0f)
+        std::vector<cv::Rect> ballsBox;
+        for (const auto& c : contours) {
+            const cv::Rect bBox = cv::boundingRect(c);
+            float ratio = static_cast<float>(bBox.width) / static_cast<float>(bBox.height);
+            if (ratio > 1.0f) {
                 ratio = 1.0f / ratio;
-
-            // Searching for a bBox almost square
-            if (ratio > 0.75 && bBox.area() >= 400)
-            {
-                balls.push_back(contours[i]);
+            }
+            // Keep blobs that are almost square AND big enough
+            if (ratio > MIN_SQUARENESS && bBox.area() >= MIN_BLOB_AREA) {
                 ballsBox.push_back(bBox);
+                cv::rectangle(res, bBox, cv::Scalar(0, 255, 0), 2);
             }
         }
-        // <<<<< Filtering
+        // <---- Contour detection and filtering
 
-        cout << "Balls found:" << ballsBox.size() << endl;
-
-        // >>>>> Detection result
-        for (size_t i = 0; i < balls.size(); i++)
-        {
-            cv::drawContours(res, balls, i, CV_RGB(20,150,20), 1);
-            cv::rectangle(res, ballsBox[i], CV_RGB(0,255,0), 2);
-
-            cv::Point center;
-            center.x = ballsBox[i].x + ballsBox[i].width / 2;
-            center.y = ballsBox[i].y + ballsBox[i].height / 2;
-            cv::circle(res, center, 2, CV_RGB(20,150,20), -1);
-
-            stringstream sstr;
-            sstr << "(" << center.x << "," << center.y << ")";
-            cv::putText(res, sstr.str(),
-                        cv::Point(center.x + 3, center.y - 3),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.5, CV_RGB(20,150,20), 2);
-        }
-        // <<<<< Detection result
-
-        // >>>>> Kalman Update
-        if (balls.size() == 0)
-        {
-            notFoundCount++;
-            cout << "notFoundCount:" << notFoundCount << endl;
-            if( notFoundCount >= 100 )
-            {
-                found = false;
+        // ----> CORRECT
+        if (ballsBox.empty()) {
+            if (found && ++notFoundCount >= MAX_LOST_FRAMES) {
+                found = false;  // track lost: wait for a new detection
             }
-            /*else
-                kf.statePost = state;*/
-        }
-        else
-        {
+        } else {
             notFoundCount = 0;
 
-            meas.at<float>(0) = ballsBox[0].x + ballsBox[0].width / 2;
-            meas.at<float>(1) = ballsBox[0].y + ballsBox[0].height / 2;
-            meas.at<float>(2) = (float)ballsBox[0].width;
-            meas.at<float>(3) = (float)ballsBox[0].height;
+            // Use the largest blob as the measurement
+            const cv::Rect& best = *std::max_element(
+                ballsBox.begin(), ballsBox.end(),
+                [](const cv::Rect& a, const cv::Rect& b) { return a.area() < b.area(); });
 
-            if (!found) // First detection!
-            {
-                // >>>> Initialization
-                kf.errorCovPre.at<float>(0) = 1; // px
-                kf.errorCovPre.at<float>(7) = 1; // px
-                kf.errorCovPre.at<float>(14) = 1;
-                kf.errorCovPre.at<float>(21) = 1;
-                kf.errorCovPre.at<float>(28) = 1; // px
-                kf.errorCovPre.at<float>(35) = 1; // px
+            meas.at<float>(0) = best.x + best.width / 2.0f;
+            meas.at<float>(1) = best.y + best.height / 2.0f;
+            meas.at<float>(2) = static_cast<float>(best.width);
+            meas.at<float>(3) = static_cast<float>(best.height);
 
+            if (!found) {
+                // First detection: initialize the state from the measurement
                 state.at<float>(0) = meas.at<float>(0);
                 state.at<float>(1) = meas.at<float>(1);
-                state.at<float>(2) = 0;
-                state.at<float>(3) = 0;
+                state.at<float>(2) = 0.0f;
+                state.at<float>(3) = 0.0f;
                 state.at<float>(4) = meas.at<float>(2);
                 state.at<float>(5) = meas.at<float>(3);
-                // <<<< Initialization
+                kf.statePost = state.clone();
 
-                kf.statePost = state;
-                
+                // Initial uncertainty: position and size are known, velocity is not
+                kf.errorCovPost = cv::Mat::zeros(stateSize, stateSize, type);
+                kf.errorCovPost.at<float>(0, 0) = 1.0f;
+                kf.errorCovPost.at<float>(1, 1) = 1.0f;
+                kf.errorCovPost.at<float>(2, 2) = 1e4f;
+                kf.errorCovPost.at<float>(3, 3) = 1e4f;
+                kf.errorCovPost.at<float>(4, 4) = 1.0f;
+                kf.errorCovPost.at<float>(5, 5) = 1.0f;
+
                 found = true;
+            } else {
+                kf.correct(meas);
             }
-            else
-                kf.correct(meas); // Kalman Correction
-
-            cout << "Measure matrix:" << endl << meas << endl;
         }
-        // <<<<< Kalman Update
+        // <---- CORRECT
 
-        // Final result
+        // Per-frame log (CSV): useful to plot the tracking result
+        const bool detected = !ballsBox.empty();
+        std::printf("%d,%d,%.1f,%.1f,%.1f,%.1f\n", frameIdx, detected ? 1 : 0,
+                    detected ? meas.at<float>(0) : -1.0f, detected ? meas.at<float>(1) : -1.0f,
+                    found ? kf.statePost.at<float>(0) : -1.0f,
+                    found ? kf.statePost.at<float>(1) : -1.0f);
+
+        cv::imshow("Threshold", mask);
         cv::imshow("Tracking", res);
 
-        // User key
-        ch = cv::waitKey(1);
+        const int key = cv::waitKey(1) & 0xFF;
+        if (key == 'q' || key == 'Q' || key == 27) {
+            break;
+        }
+        ++frameIdx;
     }
-    // <<<<< Main loop
+    // <---- Main loop
 
     return EXIT_SUCCESS;
 }
